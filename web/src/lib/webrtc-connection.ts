@@ -1,12 +1,24 @@
 /**
  * Wraps a single `RTCPeerConnection` configured for STUN-only connectivity
- * (no TURN relay - see blueprint-1.0.md section 21 for the trade-off this
- * implies for peers behind restrictive NATs).
+ * (no TURN relay, so the project stays free - see blueprint-1.0.md section 21
+ * for the trade-off this implies for peers behind restrictive NATs).
+ *
+ * One instance == one negotiation attempt. When a connection dies the owner
+ * discards the instance and builds a new one rather than trying to repair it.
  */
 import type { IceCandidateData, SdpDescription } from "../protocol";
 import { logEvent } from "./diagnostics";
 
-const ICE_SERVERS: RTCIceServer[] = [{ urls: "stun:stun.l.google.com:19302" }];
+/**
+ * Several free public STUN servers from different operators, so a single
+ * unreachable server does not prevent candidate gathering.
+ */
+const ICE_SERVERS: RTCIceServer[] = [
+  { urls: "stun:stun.l.google.com:19302" },
+  { urls: "stun:stun1.l.google.com:19302" },
+  { urls: "stun:stun.cloudflare.com:3478" },
+  { urls: "stun:global.stun.twilio.com:3478" },
+];
 
 export interface WebrtcConnectionCallbacks {
   onIceCandidate(candidate: IceCandidateData): void;
@@ -23,6 +35,7 @@ function candidateType(candidate: string): string {
 export class WebrtcConnection {
   private readonly peer: RTCPeerConnection;
   private remoteDescriptionSet = false;
+  private closed = false;
   /**
    * ICE candidates can arrive over signaling before `setRemoteDescription`
    * has completed (common when the other peer is a phone whose SDP answer
@@ -33,12 +46,6 @@ export class WebrtcConnection {
   private readonly pendingRemoteCandidates: IceCandidateData[] = [];
 
   private log(event: string, details: Record<string, unknown> = {}): void {
-    // Kept as plain console output (no UI surface) so it's cheap and always
-    // available in devtools when diagnosing real-network connection delays -
-    // see blueprint-1.0.md / repo memory notes on the "10-30s before
-    // accept/decline" investigation. Shares the page-load timeline with
-    // session-connection.ts/useFileTransfer.ts/file-receiver.ts logs so they
-    // can be lined up by elapsed time.
     logEvent("webrtc", event, details);
   }
 
@@ -47,6 +54,7 @@ export class WebrtcConnection {
     this.log("peerconnection-created");
 
     this.peer.addEventListener("icecandidate", (event) => {
+      if (this.closed) return;
       if (!event.candidate) {
         this.log("ice-gathering-finished (null candidate)");
         return;
@@ -71,18 +79,20 @@ export class WebrtcConnection {
     });
 
     this.peer.addEventListener("datachannel", (event) => {
+      if (this.closed) return;
       this.log("datachannel-received");
       callbacks.onDataChannel(event.channel);
     });
 
     this.peer.addEventListener("connectionstatechange", () => {
+      if (this.closed) return;
       this.log("connection-state", { state: this.peer.connectionState });
       callbacks.onConnectionStateChange(this.peer.connectionState);
     });
   }
 
   createDataChannel(label: string): RTCDataChannel {
-    return this.peer.createDataChannel(label);
+    return this.peer.createDataChannel(label, { ordered: true });
   }
 
   async createOffer(): Promise<SdpDescription> {
@@ -105,6 +115,7 @@ export class WebrtcConnection {
   }
 
   async addRemoteIceCandidate(candidate: IceCandidateData): Promise<void> {
+    if (this.closed) return;
     if (!this.remoteDescriptionSet) {
       this.pendingRemoteCandidates.push(candidate);
       this.log("ice-candidate-queued", {
@@ -112,7 +123,7 @@ export class WebrtcConnection {
       });
       return;
     }
-    await this.peer.addIceCandidate(candidate);
+    await this.tryAddCandidate(candidate);
   }
 
   private async drainPendingCandidates(): Promise<void> {
@@ -122,11 +133,33 @@ export class WebrtcConnection {
       this.log("ice-candidate-queue-drain", { count: queued.length });
     }
     for (const candidate of queued) {
+      await this.tryAddCandidate(candidate);
+    }
+  }
+
+  /**
+   * A single bad or late candidate must never abort the whole negotiation:
+   * other candidates can still produce a working path.
+   */
+  private async tryAddCandidate(candidate: IceCandidateData): Promise<void> {
+    if (this.closed) return;
+    try {
       await this.peer.addIceCandidate(candidate);
+    } catch (error) {
+      this.log("ice-candidate-rejected", {
+        errorMessage: error instanceof Error ? error.message : String(error),
+      });
     }
   }
 
   close(): void {
-    this.peer.close();
+    if (this.closed) return;
+    this.closed = true;
+    this.pendingRemoteCandidates.length = 0;
+    try {
+      this.peer.close();
+    } catch {
+      // Already closed.
+    }
   }
 }

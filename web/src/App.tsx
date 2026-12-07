@@ -17,23 +17,46 @@ import { useFileTransfer } from "./hooks/useFileTransfer";
 import { useQrScanner } from "./hooks/useQrScanner";
 import { useScreenWakeLock } from "./hooks/useScreenWakeLock";
 import { useSessionConnection } from "./hooks/useSessionConnection";
+import { canWriteToFolder } from "./lib/file-receiver";
 import type { BatchSendItem } from "./lib/file-sender";
 import { formatBytes } from "./lib/format-bytes";
 import { logEvent } from "./lib/diagnostics";
 import type { ConnectionStatus } from "./lib/session-connection";
 import "./App.css";
 
-const STATUS_LABELS: Record<ConnectionStatus, string> = {
-  idle: "Idle",
-  "connecting-signaling": "Connecting to signaling server…",
-  "waiting-for-peer": "Waiting for the other device to join…",
-  "connecting-webrtc": "Establishing peer-to-peer connection…",
-  connected: "Connected",
-  disconnected: "Disconnected",
-  error: "Something went wrong",
-};
-
 const SESSION_ID_PATTERN = /^[A-Za-z0-9_-]{22}$/;
+/** Query parameter of the join link, e.g. `https://app/?s=<sessionId>`. */
+const JOIN_QUERY_PARAM = "s";
+
+function describeStatus(
+  status: ConnectionStatus,
+  details: { signalingOnline: boolean; peerOnline: boolean; serverSlow: boolean },
+): string {
+  switch (status) {
+    case "idle":
+      return "Idle";
+    case "connecting-signaling":
+      return details.serverSlow
+        ? "Waking up the server… free hosting can take up to a minute."
+        : "Connecting to the server…";
+    case "waiting-for-peer":
+      return details.signalingOnline
+        ? "Waiting for the other device to join…"
+        : "Connection lost. Reconnecting…";
+    case "connecting-webrtc":
+      return "Opening the direct connection…";
+    case "connected":
+      return "Connected";
+    case "reconnecting":
+      if (!details.signalingOnline) return "Connection lost. Reconnecting…";
+      if (!details.peerOnline) {
+        return "The other device went offline. Waiting for it to come back…";
+      }
+      return "Re-opening the direct connection…";
+    case "error":
+      return "Something went wrong";
+  }
+}
 
 function toBatchItems(files: FileList): BatchSendItem[] {
   return Array.from(files).map((file) => ({
@@ -42,24 +65,77 @@ function toBatchItems(files: FileList): BatchSendItem[] {
   }));
 }
 
-function normalizeScannedSessionId(raw: string): string | null {
-  const trimmed = raw.trim();
-  return SESSION_ID_PATTERN.test(trimmed) ? trimmed : null;
+/**
+ * Accepts either a bare session ID or a full join link (what the QR code
+ * holds) and returns the session ID, or null if neither is recognised.
+ */
+function extractSessionId(raw: string): string | null {
+  const compact = raw.replace(/\s+/g, "");
+  if (SESSION_ID_PATTERN.test(compact)) return compact;
+
+  try {
+    const fromLink = new URL(raw.trim()).searchParams.get(JOIN_QUERY_PARAM);
+    const candidate = fromLink?.trim() ?? "";
+    return SESSION_ID_PATTERN.test(candidate) ? candidate : null;
+  } catch {
+    return null;
+  }
+}
+
+function buildJoinLink(sessionId: string): string {
+  const url = new URL(window.location.href);
+  url.search = "";
+  url.hash = "";
+  url.searchParams.set(JOIN_QUERY_PARAM, sessionId);
+  return url.toString();
+}
+
+/** The session ID carried by the page URL (scanned QR / shared link), if any. */
+function readJoinIdFromUrl(): string | null {
+  try {
+    const value = new URL(window.location.href).searchParams.get(
+      JOIN_QUERY_PARAM,
+    );
+    return value ? extractSessionId(value) : null;
+  } catch {
+    return null;
+  }
+}
+
+function removeJoinParamFromUrl(): void {
+  try {
+    const url = new URL(window.location.href);
+    if (!url.searchParams.has(JOIN_QUERY_PARAM)) return;
+    url.searchParams.delete(JOIN_QUERY_PARAM);
+    window.history.replaceState(null, "", url.toString());
+  } catch {
+    // Cosmetic only.
+  }
 }
 
 function App() {
+  // A link/QR scanned with the phone camera opens the page with `?s=<id>`.
+  const [initialJoinId] = useState(readJoinIdFromUrl);
   const {
     status,
     sessionId,
     role,
     errorMessage,
     dataChannel,
+    signalingOnline,
+    peerOnline,
+    serverSlow,
+    notice,
     createSession,
     joinSession,
     close,
-  } = useSessionConnection();
+  } = useSessionConnection({ resumeOnMount: initialJoinId === null });
   const {
     send,
+    isSending,
+    isReceiveBusy,
+    cancelIncoming,
+    transferNotice,
     sendingFile,
     outgoingOffer,
     isOutgoingPaused,
@@ -76,28 +152,39 @@ function App() {
     receivingFile,
     history,
     transferError,
-  } = useFileTransfer(dataChannel);
+  } = useFileTransfer(dataChannel, sessionId);
   const [joinInput, setJoinInput] = useState("");
   const [joinedSessionId, setJoinedSessionId] = useState<string | null>(null);
-  const [copied, setCopied] = useState(false);
+  const [copied, setCopied] = useState<"id" | "link" | null>(null);
   const filesInputRef = useRef<HTMLInputElement>(null);
   const pickerTimeoutRef = useRef<number | null>(null);
   const pickerReturnCheckRef = useRef<number | null>(null);
-  const isSending = sendingFile !== null || outgoingOffer !== null;
   const activeTransfer = sendingFile ?? receivingFile;
-  const displaySessionId =
-    sessionId ?? (role === "guest" ? joinedSessionId : null);
+  const displaySessionId = sessionId ?? joinedSessionId;
   const channelState = dataChannel?.readyState ?? "pending";
   const isTransferInFlight =
-    outgoingOffer !== null || sendingFile !== null || receivingFile !== null;
+    isSending || isReceiveBusy || receivingFile !== null;
   const { isActive: wakeLockActive } = useScreenWakeLock(isTransferInFlight);
+
+  // Closing or reloading mid-transfer would silently abandon it.
+  useEffect(() => {
+    if (!isTransferInFlight) return;
+    const warn = (event: BeforeUnloadEvent): void => {
+      event.preventDefault();
+      event.returnValue = "";
+    };
+    window.addEventListener("beforeunload", warn);
+    return () => window.removeEventListener("beforeunload", warn);
+  }, [isTransferInFlight]);
   const [offerElapsedSeconds, setOfferElapsedSeconds] = useState(0);
   const [pickerPending, setPickerPending] = useState<{
     kind: "files";
     startedAt: number;
   } | null>(null);
   const [pickerElapsedSeconds, setPickerElapsedSeconds] = useState(0);
-  const isUploadBusy = isSending || pickerPending !== null;
+  const isUploadBusy =
+    isSending || isReceiveBusy || pickerPending !== null;
+  const [sessionError, setSessionError] = useState<string | null>(null);
 
   // Dark mode — persisted to localStorage
   const [theme, setTheme] = useState<"light" | "dark">(() => {
@@ -114,7 +201,6 @@ function App() {
   // Toast notifications
   const [toast, setToast] = useState<string | null>(null);
   const toastTimerRef = useRef<number | null>(null);
-  const prevStatusRef = useRef<typeof status>(status);
   const [qrDataUrl, setQrDataUrl] = useState<string | null>(null);
   const [qrModalOpen, setQrModalOpen] = useState(false);
   const [scanPanelOpen, setScanPanelOpen] = useState(false);
@@ -126,7 +212,6 @@ function App() {
     sessionId: string;
     timestampMs: number;
   } | null>(null);
-  const lastHistoryToastIdRef = useRef<string | null>(null);
 
   const showToast = useCallback((message: string, durationMs = 5000): void => {
     if (toastTimerRef.current !== null)
@@ -143,7 +228,7 @@ function App() {
     stop: stopScan,
   } = useQrScanner({
     onDecode: (text) => {
-      const scannedSessionId = normalizeScannedSessionId(text);
+      const scannedSessionId = extractSessionId(text);
 
       if (!scannedSessionId) {
         logEvent("ui", "qr-scan-invalid", { reason: "format" });
@@ -211,23 +296,46 @@ function App() {
     }
   }, [theme]);
 
+  // The connection layer now heals dropped links by itself. Only a session
+  // that truly ended reaches here, with a human-readable reason.
   useEffect(() => {
-    if (prevStatusRef.current === "connected" && status === "disconnected") {
-      showToast("The other device has disconnected.");
-      // Fully reset local join state when a live session drops.
-      setJoinInput("");
-      setJoinedSessionId(null);
-      // Reset the session so sessionId and role are cleared
-      close();
-    }
-    if (status === "error" && errorMessage) {
-      showToast(errorMessage);
-      // Recover to the initial UI so the user can immediately retry joining.
-      setJoinedSessionId(null);
-      close();
-    }
-    prevStatusRef.current = status;
-  }, [status, errorMessage, close, showToast]);
+    if (!notice) return;
+    showToast(notice.text, notice.kind === "error" ? 8000 : 5000);
+    if (notice.kind === "error") setSessionError(notice.text);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [notice?.id]);
+
+  useEffect(() => {
+    if (status !== "error" || !errorMessage) return;
+    showToast(errorMessage, 8000);
+    setSessionError(errorMessage);
+    // Back to the start screen so the person can immediately retry.
+    setJoinedSessionId(null);
+    close();
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [status, errorMessage]);
+
+  useEffect(() => {
+    if (status === "idle") setJoinedSessionId(null);
+  }, [status]);
+
+  useEffect(() => {
+    if (!transferNotice) return;
+    showToast(transferNotice.text, 3600);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [transferNotice?.id]);
+
+  // Auto-join from a scanned QR / opened link, then tidy the address bar.
+  useEffect(() => {
+    if (!initialJoinId) return;
+    removeJoinParamFromUrl();
+    setJoinInput(initialJoinId);
+    setJoinedSessionId(initialJoinId);
+    setSessionError(null);
+    joinSession(initialJoinId);
+    // Runs once for the link that opened the page.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [initialJoinId]);
 
   useEffect(() => {
     if (status === "idle" || status === "connected" || status === "error") {
@@ -263,9 +371,10 @@ function App() {
     }
 
     let cancelled = false;
-    void QRCode.toDataURL(displaySessionId, {
-      margin: 1,
-      width: 220,
+    // The QR holds a link, so any phone camera can open it and join directly.
+    void QRCode.toDataURL(buildJoinLink(displaySessionId), {
+      margin: 2,
+      width: 300,
       errorCorrectionLevel: "M",
     })
       .then((url) => {
@@ -296,20 +405,6 @@ function App() {
   }, [qrModalOpen]);
 
   useEffect(() => {
-    const latest = history[history.length - 1];
-    if (!latest) return;
-    if (latest.id === lastHistoryToastIdRef.current) return;
-    lastHistoryToastIdRef.current = latest.id;
-    if (latest.status !== "complete") return;
-
-    const directionLabel = latest.direction === "sent" ? "Sent" : "Received";
-    showToast(
-      `${directionLabel} ${latest.relativePath} (${formatBytes(latest.size)})`,
-      3600,
-    );
-  }, [history, showToast]);
-
-  useEffect(() => {
     if (!outgoingOffer) {
       setOfferElapsedSeconds(0);
       return;
@@ -338,13 +433,15 @@ function App() {
       // Give the browser a short window to dispatch `change` if the user did
       // actually pick files; if no transfer has started by then, treat the
       // picker dismissal as an implicit cancel.
+      // On phones the `change` event can trail the page coming back to the
+      // foreground by a second or more (big selections, cloud files).
       pickerReturnCheckRef.current = window.setTimeout(() => {
         pickerReturnCheckRef.current = null;
         const filesCount = filesInputRef.current?.files?.length ?? 0;
         if (filesCount > 0) return;
         if (outgoingOffer || sendingFile) return;
         clearPickerPending("picker-dismissed");
-      }, 350);
+      }, 1500);
     }
 
     function handleWindowFocus(): void {
@@ -357,9 +454,10 @@ function App() {
       }
     }
 
+    // Only a UI safety net: the picker can legitimately stay open for minutes.
     pickerTimeoutRef.current = window.setTimeout(() => {
       clearPickerPending("timeout");
-    }, 60_000);
+    }, 10 * 60_000);
 
     window.addEventListener("focus", handleWindowFocus);
     document.addEventListener("visibilitychange", handleVisibilityChange);
@@ -378,6 +476,17 @@ function App() {
       }
     };
   }, [pickerPending, outgoingOffer, sendingFile]);
+
+  // Modern browsers fire `cancel` on a file input when the picker is
+  // dismissed without a choice; use it to drop the "preparing" state at once.
+  useEffect(() => {
+    const input = filesInputRef.current;
+    if (!input) return;
+    const handleCancel = (): void => clearPickerPending("picker-cancelled");
+    input.addEventListener("cancel", handleCancel);
+    return () => input.removeEventListener("cancel", handleCancel);
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [status]);
 
   useEffect(() => {
     // Clear picker-pending once the transfer pipeline has actually started.
@@ -480,6 +589,7 @@ function App() {
       sessionId: scanJoinCandidateId,
     });
     setScanJoinPending(true);
+    setSessionError(null);
     setJoinedSessionId(scanJoinCandidateId);
     setScanJoinCandidateId(null);
     showToast("QR scanned. Connecting...");
@@ -488,6 +598,7 @@ function App() {
 
   function handleCreateSession(): void {
     setJoinedSessionId(null);
+    setSessionError(null);
     stopScan();
     setScanPanelOpen(false);
     createSession();
@@ -495,12 +606,28 @@ function App() {
 
   function handleJoinSubmit(event: FormEvent<HTMLFormElement>): void {
     event.preventDefault();
-    const trimmed = joinInput.trim();
-    if (!trimmed) return;
+    if (!joinInput.trim()) return;
+    // Accepts a bare session ID or a pasted join link.
+    const parsedId = extractSessionId(joinInput);
+    if (!parsedId) {
+      showToast("That doesn't look like a valid session ID or link.");
+      return;
+    }
     stopScan();
     setScanPanelOpen(false);
-    setJoinedSessionId(trimmed);
-    joinSession(trimmed);
+    setSessionError(null);
+    setJoinedSessionId(parsedId);
+    joinSession(parsedId);
+  }
+
+  function handleLeave(): void {
+    logEvent("ui", "leave-clicked", { status });
+    stopScan();
+    setScanPanelOpen(false);
+    setJoinInput("");
+    setJoinedSessionId(null);
+    setSessionError(null);
+    close();
   }
 
   function handleFilesChosen(event: ChangeEvent<HTMLInputElement>): void {
@@ -528,14 +655,27 @@ function App() {
     filesInputRef.current?.click();
   }
 
-  async function copySessionId(): Promise<void> {
-    if (!displaySessionId) return;
+  async function copyText(text: string, which: "id" | "link"): Promise<void> {
     try {
-      await navigator.clipboard.writeText(displaySessionId);
-      setCopied(true);
-      window.setTimeout(() => setCopied(false), 1200);
+      await navigator.clipboard.writeText(text);
+      setCopied(which);
+      window.setTimeout(() => setCopied(null), 1200);
     } catch {
-      setCopied(false);
+      setCopied(null);
+      showToast("Couldn't copy. Select the text and copy it manually.");
+    }
+  }
+
+  async function shareJoinLink(): Promise<void> {
+    if (!displaySessionId || !navigator.share) return;
+    try {
+      await navigator.share({
+        title: "GoodBoyExpress",
+        text: "Join my GoodBoyExpress session to swap files:",
+        url: buildJoinLink(displaySessionId),
+      });
+    } catch {
+      // The person closed the share sheet; nothing to do.
     }
   }
 
@@ -562,7 +702,9 @@ function App() {
 
       <section className="surface">
         <section className="status-card">
-          <p className="status-label">{STATUS_LABELS[status]}</p>
+          <p className="status-label" role="status" aria-live="polite">
+            {describeStatus(status, { signalingOnline, peerOnline, serverSlow })}
+          </p>
           {role && <p className="role">Role: {role}</p>}
           <p className="role">Channel: {channelState}</p>
           {displaySessionId && (
@@ -572,6 +714,18 @@ function App() {
             <p className="role role--wake-lock">Screen: staying awake</p>
           )}
           {errorMessage && <p className="error">{errorMessage}</p>}
+          {sessionError && status === "idle" && (
+            <p className="error">{sessionError}</p>
+          )}
+          {status !== "idle" && (
+            <button
+              type="button"
+              className="leave-button"
+              onClick={handleLeave}
+            >
+              Leave session
+            </button>
+          )}
         </section>
 
         {status === "idle" && (
@@ -604,9 +758,14 @@ function App() {
                 <input
                   id="join-session-input"
                   type="text"
-                  placeholder="Paste session ID"
+                  placeholder="Paste session ID or link"
                   value={joinInput}
                   onChange={(event) => setJoinInput(event.target.value)}
+                  autoComplete="off"
+                  autoCapitalize="off"
+                  autoCorrect="off"
+                  spellCheck={false}
+                  enterKeyHint="go"
                 />
                 <button type="submit">Join</button>
               </div>
@@ -660,9 +819,27 @@ function App() {
             <p>Session ID</p>
             <div className="share-row">
               <code>{displaySessionId}</code>
-              <button type="button" onClick={() => void copySessionId()}>
-                {copied ? "Copied" : "Copy"}
+              <button
+                type="button"
+                onClick={() => void copyText(displaySessionId, "id")}
+              >
+                {copied === "id" ? "Copied" : "Copy ID"}
               </button>
+              {role === "host" && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    void copyText(buildJoinLink(displaySessionId), "link")
+                  }
+                >
+                  {copied === "link" ? "Copied" : "Copy link"}
+                </button>
+              )}
+              {role === "host" && typeof navigator.share === "function" && (
+                <button type="button" onClick={() => void shareJoinLink()}>
+                  Share
+                </button>
+              )}
               {role === "host" && (
                 <button
                   type="button"
@@ -693,8 +870,8 @@ function App() {
               <img
                 src={qrDataUrl}
                 alt="QR code for joining this session"
-                width={220}
-                height={220}
+                width={260}
+                height={260}
               />
               <code>{displaySessionId}</code>
               <p className="qr-modal-hint">
@@ -705,6 +882,19 @@ function App() {
               </button>
             </div>
           </div>
+        )}
+
+        {status === "reconnecting" && (
+          <section className="reconnect-panel" aria-live="polite">
+            <span className="reconnect-paw" aria-hidden="true">
+              🐾
+            </span>
+            <p className="reconnect-title">Hang tight, fetching the link back…</p>
+            <p className="reconnect-body">
+              Keep this page open. If you switched apps to pick a file, it
+              reconnects by itself as soon as you come back.
+            </p>
+          </section>
         )}
 
         {status === "connected" && (
@@ -718,6 +908,11 @@ function App() {
               >
                 Upload files
               </button>
+              {isReceiveBusy && !isSending && (
+                <p className="upload-hint" role="status">
+                  Receiving files. You can send once this finishes.
+                </p>
+              )}
 
               <input
                 ref={filesInputRef}
@@ -865,6 +1060,15 @@ function App() {
                   }
                 />
                 <TransferMeta telemetry={receivingTelemetry} />
+                <div className="transfer-controls transfer-controls--single">
+                  <button
+                    type="button"
+                    className="btn-cancel"
+                    onClick={cancelIncoming}
+                  >
+                    Stop receiving
+                  </button>
+                </div>
               </>
             )}
 
@@ -905,6 +1109,11 @@ function App() {
               {incomingOffer.fileCount} file
               {incomingOffer.fileCount === 1 ? "" : "s"} ·{" "}
               {formatBytes(incomingOffer.totalBytes)}
+            </p>
+            <p className="offer-modal-note">
+              {canWriteToFolder()
+                ? "After you accept, you'll choose a folder to save them in."
+                : "After you accept, files are saved to your Downloads."}
             </p>
             <div className="offer-actions offer-actions--modal">
               <button

@@ -42,6 +42,8 @@ export function useQrScanner({ onDecode }: UseQrScannerOptions) {
   }, []);
 
   const start = useCallback(async (): Promise<boolean> => {
+    // Reset first so a repeated failure still produces a fresh message.
+    setErrorMessage(null);
     if (!window.isSecureContext) {
       setErrorMessage("QR scanning requires HTTPS (or localhost).");
       return false;

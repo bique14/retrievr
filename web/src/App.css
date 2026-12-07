@@ -1936,3 +1936,222 @@
   box-shadow: 0 8px 28px rgba(0, 0, 0, 0.6);
 }
 
+
+/* ═══ Mobile-first polish & session reliability UI ═══════════════════ */
+
+html {
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+  /* A pull-to-refresh mid-transfer would reload the page and drop it. */
+  overscroll-behavior: none;
+}
+
+html,
+body,
+#root {
+  /* `dvh` tracks the browser toolbar on phones; `svh` stays as a fallback. */
+  height: 100svh;
+  height: 100dvh;
+}
+
+body {
+  overscroll-behavior: none;
+}
+
+button,
+a,
+input,
+label,
+select,
+textarea {
+  touch-action: manipulation;
+  -webkit-tap-highlight-color: transparent;
+}
+
+/* iOS Safari zooms the whole page when a focused input is under 16px. */
+input,
+select,
+textarea,
+.join-form input {
+  font-size: max(16px, 1rem);
+}
+
+#session {
+  --pad-y: 20px;
+  --pad-x: 16px;
+  height: 100svh;
+  height: 100dvh;
+  padding-top: max(var(--pad-y), env(safe-area-inset-top));
+  padding-bottom: max(var(--pad-y), env(safe-area-inset-bottom));
+  padding-left: max(var(--pad-x), env(safe-area-inset-left));
+  padding-right: max(var(--pad-x), env(safe-area-inset-right));
+}
+
+@media (max-width: 760px) {
+  #session {
+    --pad-y: 12px;
+    --pad-x: 12px;
+  }
+}
+
+/* Comfortable thumb targets (44px is the iOS/Android guideline). */
+.theme-toggle {
+  width: 44px;
+  height: 44px;
+  top: max(10px, env(safe-area-inset-top));
+  right: max(10px, env(safe-area-inset-right));
+}
+
+.primary-cta,
+.upload-trigger,
+.join-form button,
+.scan-toggle,
+.share button,
+.offer-actions button,
+.transfer-controls button,
+.scan-actions button,
+.qr-modal > button {
+  min-height: 44px;
+}
+
+.toast-close {
+  min-width: 36px;
+  min-height: 36px;
+  display: grid;
+  place-items: center;
+  font-size: 1rem;
+}
+
+/* Long messages (e.g. connection advice) must wrap instead of being clipped. */
+.toast {
+  bottom: max(20px, calc(env(safe-area-inset-bottom) + 12px));
+  width: max-content;
+  max-width: min(520px, calc(100vw - 24px));
+  white-space: normal;
+}
+
+.toast-message {
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+}
+
+/* Session ID on its own line; action buttons share the next row. */
+.share-row {
+  flex-wrap: wrap;
+}
+
+.share code {
+  flex: 1 1 100%;
+}
+
+.share-row button {
+  flex: 1 1 auto;
+}
+
+.surface {
+  padding-bottom: max(22px, env(safe-area-inset-bottom));
+}
+
+@media (max-width: 760px) {
+  .surface {
+    padding-bottom: max(14px, env(safe-area-inset-bottom));
+  }
+}
+
+.leave-button {
+  width: 100%;
+  margin-top: 6px;
+  padding: 10px 16px;
+  font: inherit;
+  font-weight: 600;
+  color: var(--danger-600);
+  background: transparent;
+  border: 1px solid rgba(190, 47, 47, 0.4);
+  border-radius: 12px;
+  cursor: pointer;
+  transition: background 0.2s ease;
+}
+
+.leave-button:hover {
+  background: rgba(190, 47, 47, 0.07);
+}
+
+.leave-button:focus-visible {
+  outline: 3px solid rgba(190, 47, 47, 0.35);
+  outline-offset: 2px;
+}
+
+.reconnect-panel {
+  display: grid;
+  justify-items: center;
+  gap: 8px;
+  padding: 20px 16px;
+  text-align: center;
+  border: 1px dashed rgba(163, 104, 27, 0.4);
+  border-radius: 16px;
+  background: var(--mint-100);
+}
+
+.reconnect-paw {
+  font-size: 2rem;
+  line-height: 1;
+  animation: reconnect-bob 1.3s ease-in-out infinite;
+}
+
+.reconnect-title {
+  margin: 0;
+  font-family: "Sora", sans-serif;
+  font-weight: 600;
+  color: var(--ink-900);
+}
+
+.reconnect-body {
+  margin: 0;
+  font-size: 0.9rem;
+  color: var(--ink-700);
+}
+
+@keyframes reconnect-bob {
+  0%,
+  100% {
+    transform: translateY(0) rotate(-8deg);
+  }
+  50% {
+    transform: translateY(-6px) rotate(8deg);
+  }
+}
+
+.upload-hint {
+  margin: 8px 0 0;
+  font-size: 0.88rem;
+  text-align: center;
+  color: var(--ink-500);
+}
+
+.offer-modal-note {
+  font-size: 0.9rem;
+  color: var(--ink-500);
+}
+
+.offer-modal-backdrop {
+  padding: max(16px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right))
+    max(16px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
+  overflow-y: auto;
+}
+
+.qr-modal {
+  width: min(360px, 100%);
+}
+
+.qr-modal img {
+  width: min(280px, 72vw);
+  height: auto;
+  aspect-ratio: 1;
+  image-rendering: pixelated;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .reconnect-paw {
+    animation: none;
+  }
+}

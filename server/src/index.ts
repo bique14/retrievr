@@ -2,111 +2,151 @@
  * Signaling server: pairs exactly two browser peers per session and relays
  * SDP/ICE messages between them so they can establish a direct WebRTC
  * DataChannel. It never sees file data - only see blueprint-1.0.md section 2.
+ *
+ * Sessions survive short socket drops (see session-store.ts), which is what
+ * lets a phone go to the background to pick a file and come back.
  */
-import { randomBytes } from "node:crypto";
 import { parseClientMessage } from "./message-parser";
-import {
-  MAX_MESSAGE_BYTES,
-  SESSION_ID_BYTES,
-  sessionTopic,
-  type ServerMessage,
-  type SessionRole,
-} from "./protocol";
-import { CreateSessionRateLimiter } from "./rate-limiter";
+import { MAX_MESSAGE_BYTES, type ServerMessage, type SessionRole } from "./protocol";
+import { FixedWindowRateLimiter } from "./rate-limiter";
 import { SessionStore } from "./session-store";
 
 const PORT = Number(process.env.PORT ?? 8787);
+const MAX_SESSIONS = Number(process.env.MAX_SESSIONS ?? 5000);
+
+/**
+ * Optional comma-separated list of allowed browser origins, e.g.
+ * `https://retrievr.vercel.app`. Unset = allow any origin (fine for a public
+ * free project; set it to stop other sites from using your server).
+ */
+const ALLOWED_ORIGINS = (process.env.ALLOWED_ORIGINS ?? "")
+  .split(",")
+  .map((origin) => origin.trim().replace(/\/$/, ""))
+  .filter(Boolean);
+
+/** After this many malformed messages a socket is dropped. */
+const MAX_INVALID_MESSAGES = 20;
 
 interface SocketData {
+  id: number;
+  ip: string;
   sessionId: string | null;
   role: SessionRole | null;
-  ip: string;
+  invalidCount: number;
 }
 
-const sessions = new SessionStore();
-const createSessionLimiter = new CreateSessionRateLimiter();
-setInterval(() => createSessionLimiter.sweepExpired(), 60 * 1000);
+type Socket = Bun.ServerWebSocket<SocketData>;
+
+const sessions = new SessionStore({ maxSessions: MAX_SESSIONS });
+
+// Generous enough for carrier-grade NAT / campus Wi-Fi where many people
+// share one public IP, strict enough to stop scripted abuse.
+const createLimiter = new FixedWindowRateLimiter(60_000, 30);
+const joinLimiter = new FixedWindowRateLimiter(60_000, 90);
+const rejoinLimiter = new FixedWindowRateLimiter(60_000, 180);
+// ICE candidates arrive in bursts, so allow plenty per short window.
+const socketLimiter = new FixedWindowRateLimiter(5_000, 150);
+
+setInterval(() => {
+  createLimiter.sweepExpired();
+  joinLimiter.sweepExpired();
+  rejoinLimiter.sweepExpired();
+  socketLimiter.sweepExpired();
+}, 60_000).unref();
+
+let nextSocketId = 1;
 
 function logInfo(event: string, details: Record<string, unknown> = {}): void {
-  const timestamp = new Date().toISOString();
-  console.log(`[${timestamp}] [info] ${event}`, details);
+  console.log(`[${new Date().toISOString()}] [info] ${event}`, details);
 }
 
 function logWarn(event: string, details: Record<string, unknown> = {}): void {
-  const timestamp = new Date().toISOString();
-  console.warn(`[${timestamp}] [warn] ${event}`, details);
+  console.warn(`[${new Date().toISOString()}] [warn] ${event}`, details);
 }
 
-function send(
-  ws: Bun.ServerWebSocket<SocketData>,
-  message: ServerMessage,
-): void {
-  ws.send(JSON.stringify(message));
-}
-
-function broadcast(
-  ws: Bun.ServerWebSocket<SocketData>,
-  topic: string,
-  message: ServerMessage,
-): void {
-  ws.publish(topic, JSON.stringify(message));
+function send(ws: Socket, message: ServerMessage): void {
+  try {
+    ws.send(JSON.stringify(message));
+  } catch {
+    // Socket is closing; nothing useful to do.
+  }
 }
 
 function sendError(
-  ws: Bun.ServerWebSocket<SocketData>,
+  ws: Socket,
   code: Extract<ServerMessage, { type: "error" }>["code"],
   message: string,
 ): void {
-  logWarn("send-error", {
-    code,
-    message,
-    sessionId: ws.data.sessionId,
-    role: ws.data.role,
-    ip: ws.data.ip,
-  });
   send(ws, { type: "error", code, message });
 }
 
-function generateSessionId(): string {
-  return randomBytes(SESSION_ID_BYTES).toString("base64url");
+/**
+ * Behind Render's proxy `requestIP` is the proxy, not the user, so prefer the
+ * first `X-Forwarded-For` entry. (A client can spoof this to dodge the rate
+ * limit, but that only weakens abuse protection - it never exposes sessions.)
+ */
+function clientIp(request: Request, server: Bun.Server<SocketData>): string {
+  const forwarded = request.headers.get("x-forwarded-for");
+  const first = forwarded?.split(",")[0]?.trim();
+  if (first) return first;
+  return server.requestIP(request)?.address ?? "unknown";
+}
+
+function isOriginAllowed(request: Request): boolean {
+  if (ALLOWED_ORIGINS.length === 0) return true;
+  const origin = request.headers.get("origin");
+  return origin !== null && ALLOWED_ORIGINS.includes(origin.replace(/\/$/, ""));
 }
 
 const server = Bun.serve<SocketData>({
   port: PORT,
 
   fetch(request, server) {
-    if (new URL(request.url).pathname === "/health") {
+    const { pathname } = new URL(request.url);
+
+    if (pathname === "/health") {
+      // The web app pings this on page load to wake a sleeping free-tier
+      // instance before the user presses "Create session".
       return new Response(JSON.stringify({ status: "ok" }), {
-        headers: { "content-type": "application/json" },
+        headers: {
+          "content-type": "application/json",
+          "access-control-allow-origin": "*",
+          "cache-control": "no-store",
+        },
       });
     }
-    const ip = server.requestIP(request)?.address ?? "unknown";
-    logInfo("http-upgrade-attempt", { ip, url: request.url });
-    if (server.upgrade(request, { data: { sessionId: null, role: null, ip } }))
-      return;
-    logWarn("http-upgrade-failed", { ip, url: request.url });
-    return new Response(
-      "GoodBoyExpress signaling server: WebSocket endpoint only",
-      {
-        status: 400,
-      },
-    );
+
+    if (!isOriginAllowed(request)) {
+      logWarn("origin-rejected", { origin: request.headers.get("origin") });
+      return new Response("Origin not allowed", { status: 403 });
+    }
+
+    const data: SocketData = {
+      id: nextSocketId++,
+      ip: clientIp(request, server),
+      sessionId: null,
+      role: null,
+      invalidCount: 0,
+    };
+    if (server.upgrade(request, { data })) return;
+
+    return new Response("Retrievr signaling server: WebSocket endpoint only", {
+      status: 400,
+    });
   },
 
   websocket: {
     maxPayloadLength: MAX_MESSAGE_BYTES,
-
-    open(ws) {
-      logInfo("ws-open", { ip: ws.data.ip });
-    },
+    // Clients ping every ~20s; this only reaps sockets that went silent.
+    idleTimeout: 120,
+    sendPings: true,
 
     message(ws, raw) {
-      logInfo("ws-message", {
-        ip: ws.data.ip,
-        sessionId: ws.data.sessionId,
-        role: ws.data.role,
-        kind: typeof raw,
-      });
+      if (!socketLimiter.tryConsume(String(ws.data.id))) {
+        logWarn("socket-rate-limited", { socketId: ws.data.id });
+        ws.close(1008, "Too many messages");
+        return;
+      }
 
       if (typeof raw !== "string") {
         sendError(ws, "INVALID_MESSAGE", "Binary frames are not supported.");
@@ -115,37 +155,44 @@ const server = Bun.serve<SocketData>({
 
       const message = parseClientMessage(raw);
       if (!message) {
-        sendError(ws, "INVALID_MESSAGE", "Invalid session ID.");
+        ws.data.invalidCount += 1;
+        sendError(ws, "INVALID_MESSAGE", "Invalid message.");
+        if (ws.data.invalidCount >= MAX_INVALID_MESSAGES) {
+          ws.close(1008, "Too many invalid messages");
+        }
         return;
       }
 
       switch (message.type) {
+        case "ping": {
+          send(ws, { type: "pong" });
+          return;
+        }
+
         case "create-session": {
           if (ws.data.sessionId !== null) {
             sendError(ws, "INVALID_MESSAGE", "Already in a session.");
             return;
           }
-
-          if (!createSessionLimiter.tryConsume(ws.data.ip)) {
-            sendError(
-              ws,
-              "RATE_LIMITED",
-              "Too many sessions created. Try again shortly.",
-            );
+          if (!createLimiter.tryConsume(ws.data.ip)) {
+            sendError(ws, "RATE_LIMITED", "Too many sessions created. Try again shortly.");
             return;
           }
 
-          const sessionId = generateSessionId();
-          sessions.create(sessionId);
-          ws.data.sessionId = sessionId;
+          const result = sessions.create(ws);
+          if (!result.ok) {
+            sendError(ws, result.code, "The server is busy. Try again shortly.");
+            return;
+          }
+
+          ws.data.sessionId = result.sessionId;
           ws.data.role = "host";
-          ws.subscribe(sessionTopic(sessionId));
-          logInfo("session-created", {
-            sessionId,
-            role: ws.data.role,
-            ip: ws.data.ip,
+          logInfo("session-created", { active: sessions.size });
+          send(ws, {
+            type: "session-created",
+            sessionId: result.sessionId,
+            token: result.token,
           });
-          send(ws, { type: "session-created", sessionId });
           return;
         }
 
@@ -154,72 +201,104 @@ const server = Bun.serve<SocketData>({
             sendError(ws, "INVALID_MESSAGE", "Already in a session.");
             return;
           }
-
-          const result = sessions.join(message.sessionId);
-          if (!result.ok) {
-            sendError(ws, result.code, "Unable to join session.");
+          if (!joinLimiter.tryConsume(ws.data.ip)) {
+            sendError(ws, "RATE_LIMITED", "Too many attempts. Try again shortly.");
             return;
           }
 
-          const topic = sessionTopic(message.sessionId);
-          ws.data.sessionId = message.sessionId;
-          ws.data.role = "guest";
-          ws.subscribe(topic);
-          logInfo("session-joined", {
-            sessionId: message.sessionId,
-            role: ws.data.role,
-            ip: ws.data.ip,
-          });
-          send(ws, { type: "session-joined", role: "guest" });
-          broadcast(ws, topic, { type: "peer-joined" });
-          return;
-        }
-
-        case "signal": {
-          if (ws.data.sessionId === null) {
+          const result = sessions.join(message.sessionId, ws);
+          if (!result.ok) {
             sendError(
               ws,
-              "NOT_IN_SESSION",
-              "Join or create a session before signaling.",
+              result.code,
+              result.code === "SESSION_FULL"
+                ? "This session already has two devices."
+                : "Session not found or expired.",
             );
             return;
           }
 
-          broadcast(ws, sessionTopic(ws.data.sessionId), {
-            type: "signal",
-            payload: message.payload,
+          ws.data.sessionId = message.sessionId;
+          ws.data.role = "guest";
+          logInfo("session-joined", { active: sessions.size });
+          send(ws, {
+            type: "session-joined",
+            role: "guest",
+            token: result.token,
+            peerOnline: result.peerOnline,
           });
-          logInfo("signal-relayed", {
-            sessionId: ws.data.sessionId,
-            role: ws.data.role,
-            ip: ws.data.ip,
-            signalKind: message.payload.kind,
+          return;
+        }
+
+        case "rejoin-session": {
+          if (ws.data.sessionId !== null) {
+            sendError(ws, "INVALID_MESSAGE", "Already in a session.");
+            return;
+          }
+          if (!rejoinLimiter.tryConsume(ws.data.ip)) {
+            sendError(ws, "RATE_LIMITED", "Too many attempts. Try again shortly.");
+            return;
+          }
+
+          const result = sessions.rejoin(
+            message.sessionId,
+            message.token,
+            ws,
+            message.needsNegotiation,
+          );
+          if (!result.ok) {
+            sendError(
+              ws,
+              result.code,
+              result.code === "INVALID_TOKEN"
+                ? "Could not verify this device for the session."
+                : "Session not found or expired.",
+            );
+            return;
+          }
+
+          ws.data.sessionId = message.sessionId;
+          ws.data.role = result.role;
+          logInfo("session-rejoined", { role: result.role });
+          send(ws, {
+            type: "session-rejoined",
+            role: result.role,
+            peerPresent: result.peerPresent,
+            peerOnline: result.peerOnline,
           });
+          return;
+        }
+
+        case "leave-session": {
+          const { sessionId, role } = ws.data;
+          if (sessionId === null || role === null) return;
+          sessions.leave(sessionId, role, ws);
+          ws.data.sessionId = null;
+          ws.data.role = null;
+          logInfo("session-left", { role, active: sessions.size });
+          return;
+        }
+
+        case "signal": {
+          const { sessionId, role } = ws.data;
+          if (sessionId === null || role === null) {
+            sendError(ws, "NOT_IN_SESSION", "Join or create a session before signaling.");
+            return;
+          }
+          sessions.relay(sessionId, role, ws, message.payload);
           return;
         }
       }
     },
 
-    close(ws, code, reason) {
-      logInfo("ws-close", {
-        ip: ws.data.ip,
-        sessionId: ws.data.sessionId,
-        role: ws.data.role,
-        code,
-        reason,
-      });
+    close(ws, code) {
+      socketLimiter.forget(String(ws.data.id));
 
-      if (ws.data.sessionId === null) return;
+      const { sessionId, role } = ws.data;
+      if (sessionId === null || role === null) return;
 
-      const topic = sessionTopic(ws.data.sessionId);
-      sessions.close(ws.data.sessionId);
-      // `ws` is already disconnected here, so publish through `server`
-      // (the closure-captured instance below) rather than `ws.publish`.
-      server.publish(
-        topic,
-        JSON.stringify({ type: "peer-left" } satisfies ServerMessage),
-      );
-      logInfo("session-closed", { sessionId: ws.data.sessionId });
+      sessions.disconnect(sessionId, role, ws);
+      logInfo("ws-disconnected", { role, code, active: sessions.size });
     },
   },
 });

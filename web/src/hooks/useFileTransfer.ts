@@ -4,6 +4,10 @@
  * flight, a batch offer awaiting accept/decline, a running history of
  * completed transfers, and any transfer-level error so `App.tsx` can
  * render them.
+ *
+ * Only one direction runs at a time: while this device is sending, an
+ * incoming offer is refused as "busy", and while it is receiving, sending is
+ * blocked (see `isReceiveBusy` / `isSending`).
  */
 import { useEffect, useRef, useState } from "react";
 import {
@@ -17,8 +21,6 @@ import {
   type BatchSendItem,
   type FileSendProgress,
   TransferCancelledError,
-  TransferDeclinedError,
-  TransferDecisionTimeoutError,
 } from "../lib/file-sender";
 import { logEvent } from "../lib/diagnostics";
 
@@ -54,11 +56,19 @@ export interface TransferTelemetry {
   etaSeconds: number | null;
 }
 
+/** A short, human-readable result worth announcing (e.g. "Sent 3 files"). */
+export interface TransferNotice {
+  id: number;
+  text: string;
+}
+
 interface OutgoingRuntimeControls {
   paused: boolean;
   cancelled: boolean;
-  pauseWaiters: Array<() => void>;
 }
+
+/** Progress events can arrive hundreds of times a second; repaint at ~10 Hz. */
+const PROGRESS_INTERVAL_MS = 100;
 
 function toTelemetry(
   startedAt: number | null,
@@ -74,16 +84,31 @@ function toTelemetry(
   return { bytesPerSecond, etaSeconds };
 }
 
-let nextHistoryId = 0;
+function describeFiles(count: number): string {
+  return count === 1 ? "1 file" : `${count} files`;
+}
 
-export function useFileTransfer(dataChannel: RTCDataChannel | null) {
+let nextHistoryId = 0;
+let nextNoticeId = 0;
+
+/**
+ * @param dataChannel the open channel to the other device (or null)
+ * @param sessionKey identifies the session; history is cleared when it changes
+ */
+export function useFileTransfer(
+  dataChannel: RTCDataChannel | null,
+  sessionKey: string | null,
+) {
   const [sendingFile, setSendingFile] = useState<SendingFileState | null>(null);
   const [outgoingOffer, setOutgoingOffer] = useState<OutgoingOfferState | null>(
     null,
   );
+  const [isSending, setIsSending] = useState(false);
   const [incomingOffer, setIncomingOffer] = useState<BatchOfferInfo | null>(
     null,
   );
+  /** True from pressing Accept until the batch finishes or fails. */
+  const [incomingAccepted, setIncomingAccepted] = useState(false);
   const [receivingFile, setReceivingFile] = useState<ReceivingFileState | null>(
     null,
   );
@@ -95,14 +120,22 @@ export function useFileTransfer(dataChannel: RTCDataChannel | null) {
     useState<TransferTelemetry | null>(null);
   const [history, setHistory] = useState<TransferHistoryEntry[]>([]);
   const [transferError, setTransferError] = useState<string | null>(null);
+  const [transferNotice, setTransferNotice] = useState<TransferNotice | null>(
+    null,
+  );
+
   const receiverRef = useRef<FileReceiver | null>(null);
+  const sendInProgressRef = useRef(false);
+  const receiveActiveRef = useRef(false);
+  const receivedCountRef = useRef(0);
   const outgoingControlsRef = useRef<OutgoingRuntimeControls>({
     paused: false,
     cancelled: false,
-    pauseWaiters: [],
   });
   const sendingStartedAtRef = useRef<number | null>(null);
   const receivingStartedAtRef = useRef<number | null>(null);
+  const lastSendPaintRef = useRef(0);
+  const lastReceivePaintRef = useRef(0);
 
   function addHistoryEntry(entry: Omit<TransferHistoryEntry, "id">): void {
     nextHistoryId += 1;
@@ -112,19 +145,46 @@ export function useFileTransfer(dataChannel: RTCDataChannel | null) {
     ]);
   }
 
+  function announce(text: string): void {
+    nextNoticeId += 1;
+    setTransferNotice({ id: nextNoticeId, text });
+  }
+
+  // A different session means a different pair of devices: start a clean log.
+  useEffect(() => {
+    setHistory([]);
+  }, [sessionKey]);
+
   useEffect(() => {
     if (!dataChannel) return;
+    const channel = dataChannel;
 
-    // A fresh channel means a fresh session (e.g. the peer left and this
-    // side rejoined) — don't carry over a stale error like "Sender
-    // cancelled transfer." from the previous connection.
-    setTransferError(null);
+    // Deliberately keep any transfer error: when a link drops mid-transfer
+    // the rebuilt channel usually arrives within a second, and the person
+    // still needs to learn why their transfer stopped.
     setIsIncomingPaused(false);
 
-    const receiver = new FileReceiver(dataChannel, {
-      onOffer: setIncomingOffer,
+    function resetReceiveUi(): void {
+      receiveActiveRef.current = false;
+      setIncomingOffer(null);
+      setIncomingAccepted(false);
+      setReceivingFile(null);
+      setReceivingTelemetry(null);
+      setIsIncomingPaused(false);
+      receivingStartedAtRef.current = null;
+    }
+
+    const receiver = new FileReceiver(channel, {
+      onOffer: (offer) => {
+        receiveActiveRef.current = true;
+        setIncomingOffer(offer);
+      },
+      onOfferWithdrawn: () => {
+        resetReceiveUi();
+      },
       onFileStart: (info) => {
         receivingStartedAtRef.current = Date.now();
+        lastReceivePaintRef.current = 0;
         setReceivingFile({
           ...info,
           progress: { bytesReceived: 0, totalBytes: info.size },
@@ -132,6 +192,13 @@ export function useFileTransfer(dataChannel: RTCDataChannel | null) {
         setReceivingTelemetry({ bytesPerSecond: 0, etaSeconds: null });
       },
       onProgress: (progress) => {
+        const now = Date.now();
+        const isLast = progress.bytesReceived >= progress.totalBytes;
+        if (!isLast && now - lastReceivePaintRef.current < PROGRESS_INTERVAL_MS) {
+          return;
+        }
+        lastReceivePaintRef.current = now;
+
         const telemetry = toTelemetry(
           receivingStartedAtRef.current,
           progress.bytesReceived,
@@ -144,6 +211,7 @@ export function useFileTransfer(dataChannel: RTCDataChannel | null) {
         );
       },
       onFileComplete: (info) => {
+        receivedCountRef.current += 1;
         addHistoryEntry({
           direction: "received",
           name: info.name,
@@ -156,42 +224,78 @@ export function useFileTransfer(dataChannel: RTCDataChannel | null) {
         receivingStartedAtRef.current = null;
       },
       onBatchComplete: () => {
-        setIncomingOffer(null);
+        const count = receivedCountRef.current;
+        receivedCountRef.current = 0;
+        resetReceiveUi();
+        announce(`Received ${describeFiles(count)}`);
       },
       onError: (message) => {
-        setTransferError(message);
+        receivedCountRef.current = 0;
         // Clear any in-progress receiver UI (offer/progress/telemetry) so a
         // sender-side cancel or error doesn't leave the receiver's panel
         // stuck showing a transfer that will never complete.
-        setIncomingOffer(null);
-        setReceivingFile(null);
-        setReceivingTelemetry(null);
-        receivingStartedAtRef.current = null;
+        resetReceiveUi();
+        setTransferError(message);
       },
       onPauseChange: setIsIncomingPaused,
+      isBusy: () => sendInProgressRef.current,
     });
     receiverRef.current = receiver;
 
+    const handleChannelClosed = (): void => {
+      if (receiveActiveRef.current) {
+        setTransferError(
+          "Connection lost while receiving. The unfinished file was discarded.",
+        );
+      }
+      resetReceiveUi();
+    };
+    channel.addEventListener("close", handleChannelClosed);
+
     return () => {
+      channel.removeEventListener("close", handleChannelClosed);
+      // The link can be torn down without the channel's own close event
+      // reaching us first; make sure an interrupted receive is reported.
+      if (receiveActiveRef.current) {
+        setTransferError(
+          "Connection lost while receiving. The unfinished file was discarded.",
+        );
+      }
       receiver.dispose();
       receiverRef.current = null;
+      resetReceiveUi();
     };
   }, [dataChannel]);
 
   async function send(items: BatchSendItem[]): Promise<void> {
     if (!dataChannel || items.length === 0) return;
+    if (dataChannel.readyState !== "open") {
+      setTransferError("Not connected to the other device right now.");
+      return;
+    }
+    if (sendInProgressRef.current) {
+      setTransferError(
+        "The previous transfer is still finishing. Try again in a moment.",
+      );
+      return;
+    }
+    if (receiveActiveRef.current) {
+      setTransferError(
+        "Wait until the incoming transfer finishes before sending.",
+      );
+      return;
+    }
+
     logEvent("send", "send-called", {
       itemCount: items.length,
       channelState: dataChannel.readyState,
     });
+    sendInProgressRef.current = true;
+    setIsSending(true);
     setTransferError(null);
     setSendingTelemetry(null);
 
-    outgoingControlsRef.current = {
-      paused: false,
-      cancelled: false,
-      pauseWaiters: [],
-    };
+    outgoingControlsRef.current = { paused: false, cancelled: false };
     setIsOutgoingPaused(false);
 
     const totalBytes = items.reduce((sum, item) => sum + item.file.size, 0);
@@ -224,6 +328,7 @@ export function useFileTransfer(dataChannel: RTCDataChannel | null) {
             if (fileIndex === 0) logEvent("send", "batch-accepted");
             setOutgoingOffer(null);
             sendingStartedAtRef.current = Date.now();
+            lastSendPaintRef.current = 0;
             setSendingTelemetry({ bytesPerSecond: 0, etaSeconds: null });
             setSendingFile({
               name: item.file.name,
@@ -234,6 +339,13 @@ export function useFileTransfer(dataChannel: RTCDataChannel | null) {
             });
           },
           onFileProgress: (progress) => {
+            const now = Date.now();
+            const isLast = progress.bytesSent >= progress.totalBytes;
+            if (!isLast && now - lastSendPaintRef.current < PROGRESS_INTERVAL_MS) {
+              return;
+            }
+            lastSendPaintRef.current = now;
+
             const telemetry = toTelemetry(
               sendingStartedAtRef.current,
               progress.bytesSent,
@@ -256,48 +368,27 @@ export function useFileTransfer(dataChannel: RTCDataChannel | null) {
           },
         },
         {
-          waitIfPaused: async () => {
-            if (!outgoingControlsRef.current.paused) return;
-            await new Promise<void>((resolve) => {
-              outgoingControlsRef.current.pauseWaiters.push(resolve);
-            });
-          },
+          isPaused: () => outgoingControlsRef.current.paused,
           isCancelled: () => outgoingControlsRef.current.cancelled,
         },
       );
+      announce(`Sent ${describeFiles(items.length)}`);
     } catch (error) {
       logEvent("send", "send-failed", {
         errorName: error instanceof Error ? error.name : typeof error,
       });
-      // Notify the receiver so it can clear its pending UI (accept/decline
-      // popup or any in-progress receive panel) for sender-side failures that
-      // the receiver would not already know about locally. Do not echo a
-      // decline back to the receiver, or it overwrites the receiver's own
-      // more accurate local error (for example, unsupported folder picker on
-      // iPhone/iPad browsers).
-      if (
-        dataChannel.readyState === "open" &&
-        !(error instanceof TransferDeclinedError)
-      ) {
-        const msg =
-          error instanceof TransferCancelledError
-            ? "Sender cancelled transfer."
-            : error instanceof TransferDecisionTimeoutError
-              ? "Transfer offer expired — the receiver did not respond in time."
-              : "Sender encountered an error.";
-        dataChannel.send(
-          JSON.stringify({ type: "transfer-error", message: msg }),
+      // `sendFiles` already told the receiver when that was needed.
+      if (error instanceof TransferCancelledError) {
+        announce("Transfer cancelled");
+      } else {
+        setTransferError(
+          error instanceof Error ? error.message : "Failed to send files.",
         );
       }
-
-      setTransferError(
-        error instanceof Error ? error.message : "Failed to send files.",
-      );
     } finally {
       outgoingControlsRef.current.cancelled = true;
-      for (const wake of outgoingControlsRef.current.pauseWaiters.splice(0)) {
-        wake();
-      }
+      sendInProgressRef.current = false;
+      setIsSending(false);
       setIsOutgoingPaused(false);
       setOutgoingOffer(null);
       setSendingFile(null);
@@ -331,17 +422,11 @@ export function useFileTransfer(dataChannel: RTCDataChannel | null) {
   function resumeOutgoing(): void {
     outgoingControlsRef.current.paused = false;
     setIsOutgoingPaused(false);
-    for (const wake of outgoingControlsRef.current.pauseWaiters.splice(0)) {
-      wake();
-    }
     notifyPauseState(false);
   }
 
   function cancelOutgoing(): void {
     outgoingControlsRef.current.cancelled = true;
-    for (const wake of outgoingControlsRef.current.pauseWaiters.splice(0)) {
-      wake();
-    }
   }
 
   function clearTransferError(): void {
@@ -349,17 +434,35 @@ export function useFileTransfer(dataChannel: RTCDataChannel | null) {
   }
 
   function acceptIncoming(): void {
+    const receiver = receiverRef.current;
+    if (!receiver) return;
     setIncomingOffer(null);
-    void receiverRef.current?.accept();
+    setIncomingAccepted(true);
+    // `accept()` must start inside this click handler (user gesture), so it
+    // is called synchronously; only its outcome is awaited.
+    void receiver.accept().then((outcome) => {
+      if (outcome !== "accepted") {
+        receiveActiveRef.current = false;
+        setIncomingAccepted(false);
+      }
+    });
   }
 
   function declineIncoming(): void {
     receiverRef.current?.decline();
+    receiveActiveRef.current = false;
     setIncomingOffer(null);
+    setIncomingAccepted(false);
+  }
+
+  /** Stops a transfer that is being received. */
+  function cancelIncoming(): void {
+    receiverRef.current?.cancel();
   }
 
   return {
     send,
+    isSending,
     sendingFile,
     outgoingOffer,
     isOutgoingPaused,
@@ -371,10 +474,14 @@ export function useFileTransfer(dataChannel: RTCDataChannel | null) {
     cancelOutgoing,
     clearTransferError,
     incomingOffer,
+    isReceiveBusy:
+      incomingOffer !== null || incomingAccepted || receivingFile !== null,
     acceptIncoming,
     declineIncoming,
+    cancelIncoming,
     receivingFile,
     history,
     transferError,
+    transferNotice,
   };
 }
